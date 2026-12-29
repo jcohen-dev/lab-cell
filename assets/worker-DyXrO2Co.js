@@ -1395,7 +1395,333 @@ class FaultInjector:
         )
         self.records.append(record)
         return record
-`,u=`"""Error catalogue: every way a plan can be rejected, and the validator layer that owns it.
+`,u=`"""Run history: load JSONL run logs into a small relational database (SQLite).
+
+The logs stay the source of truth. The database is built from them, so it can be deleted and
+rebuilt at any time, and loading the same run twice replaces it instead of duplicating it.
+
+    runs 1--* plan_attempts 1--* plan_issues
+    runs 1--* steps
+    runs 1--* faults 1--* recoveries
+"""
+
+from __future__ import annotations
+
+import csv
+import sqlite3
+from collections.abc import Iterable
+from contextlib import closing
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from labcell.events import Event, EventType
+from labcell.metrics import CODE_BY_KIND, FIXED_EPOCH
+
+TABLES: tuple[str, ...] = (
+    "runs",
+    "plan_attempts",
+    "plan_issues",
+    "steps",
+    "faults",
+    "recoveries",
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id         TEXT PRIMARY KEY,
+    source         TEXT NOT NULL,     -- request, plan_file or metrics
+    started_at     TEXT,              -- UTC; NULL for metrics runs, which have no real clock
+    request        TEXT,              -- NULL for a run made from a plan file
+    status         TEXT NOT NULL,     -- completed, escalated, rejected, refused, unfinished, ...
+    exit_code      INTEGER,
+    belief_matches INTEGER            -- 1 or 0; NULL when nobody compared belief to the simulator
+);
+CREATE TABLE IF NOT EXISTS plan_attempts (
+    attempt_id INTEGER PRIMARY KEY,
+    run_id     TEXT NOT NULL REFERENCES runs (run_id) ON DELETE CASCADE,
+    attempt    INTEGER NOT NULL,
+    accepted   INTEGER NOT NULL,      -- 1 or 0
+    UNIQUE (run_id, attempt)
+);
+CREATE TABLE IF NOT EXISTS plan_issues (
+    issue_id   INTEGER PRIMARY KEY,
+    attempt_id INTEGER NOT NULL REFERENCES plan_attempts (attempt_id) ON DELETE CASCADE,
+    code       TEXT NOT NULL,
+    step_no    INTEGER,
+    message    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS steps (
+    step_id     INTEGER PRIMARY KEY,
+    run_id      TEXT NOT NULL REFERENCES runs (run_id) ON DELETE CASCADE,
+    seq         INTEGER NOT NULL,     -- position of the step's first event in the run log
+    step_no     INTEGER NOT NULL,     -- step number in the plan
+    action      TEXT NOT NULL,
+    plate_id    TEXT NOT NULL,
+    source      TEXT,
+    destination TEXT,
+    status      TEXT NOT NULL,        -- ok, failed or interrupted (by a fault or a crash)
+    UNIQUE (run_id, seq)
+);
+CREATE TABLE IF NOT EXISTS faults (
+    fault_id   INTEGER PRIMARY KEY,
+    run_id     TEXT NOT NULL REFERENCES runs (run_id) ON DELETE CASCADE,
+    code       TEXT NOT NULL,         -- PLATE_DROPPED, STATION_BUSY, PLATE_MISPLACED, ...
+    step_no    INTEGER,
+    plate_id   TEXT,
+    station_id TEXT,
+    injected   INTEGER NOT NULL,      -- 1 when the injector really caused it
+    detected   INTEGER NOT NULL,      -- 1 when the cell noticed it through its own sensors
+    outcome    TEXT NOT NULL,         -- recovered, escalated, unresolved, undetected, not_applied
+    UNIQUE (run_id, code, step_no)
+);
+CREATE TABLE IF NOT EXISTS recoveries (
+    recovery_id INTEGER PRIMARY KEY,
+    fault_id    INTEGER NOT NULL REFERENCES faults (fault_id) ON DELETE CASCADE,
+    action      TEXT NOT NULL,
+    attempt     INTEGER NOT NULL,
+    ok          INTEGER NOT NULL,     -- 1 or 0
+    detail      TEXT
+);
+CREATE INDEX IF NOT EXISTS steps_by_run ON steps (run_id);
+CREATE INDEX IF NOT EXISTS faults_by_run ON faults (run_id);
+CREATE INDEX IF NOT EXISTS issues_by_attempt ON plan_issues (attempt_id);
+CREATE INDEX IF NOT EXISTS recoveries_by_fault ON recoveries (fault_id);
+"""
+
+
+class HistoryError(ValueError):
+    """The history database or a run log cannot be used; the message is safe to show."""
+
+
+@dataclass
+class LoadResult:
+    loaded: int = 0
+    skipped: list[tuple[Path, str]] = field(default_factory=list)
+
+
+@dataclass
+class _Fault:
+    step_no: int | None
+    plate_id: str | None = None
+    station_id: str | None = None
+    injected: bool = False
+    detected: bool = False
+    escalated: bool = False
+    recoveries: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def outcome(self) -> str:
+        if not self.detected:
+            return "undetected" if self.injected else "not_applied"
+        if self.escalated:
+            return "escalated"
+        if self.recoveries and self.recoveries[-1]["ok"]:  # the last result wins
+            return "recovered"
+        return "unresolved"
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    """Open the database for writing and create any missing tables."""
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")  # SQLite leaves foreign keys off by default
+        conn.executescript(SCHEMA)
+    except sqlite3.DatabaseError as exc:
+        conn.close()
+        raise HistoryError(f"{db_path} cannot be used as a run history database: {exc}") from exc
+    return conn
+
+
+def connect_read_only(db_path: Path) -> sqlite3.Connection:
+    """Open an existing database so that no query can change it."""
+    db_path = Path(db_path)
+    if not db_path.is_file():
+        raise HistoryError(f"{db_path} does not exist yet; run \`labcell history load\` first")
+    return sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+
+
+def read_log(path: Path) -> list[Event]:
+    """Read one run log. A half-written last line (a crash) is dropped, not an error."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    events: list[Event] = []
+    for number, line in enumerate(lines, start=1):
+        try:
+            events.append(Event.model_validate_json(line))
+        except ValidationError as exc:
+            if number == len(lines) and events:
+                break
+            raise HistoryError(f"line {number} is not a run event") from exc
+    if not events:
+        raise HistoryError("the log is empty")
+    if len({e.run_id for e in events}) != 1:
+        raise HistoryError("the log mixes events from more than one run")
+    return events
+
+
+def _collect_faults(events: list[Event]) -> dict[tuple[str, int | None], _Fault]:
+    """Join what the injector did to what the cell noticed, by (code, step)."""
+    faults: dict[tuple[str, int | None], _Fault] = {}
+
+    def entry(code: str, step_no: int | None) -> _Fault:
+        return faults.setdefault((code, step_no), _Fault(step_no))
+
+    for event in events:
+        p = event.payload
+        if event.type == EventType.FAULT_INJECTED:
+            fault = entry(CODE_BY_KIND[p["kind"]], p["step_id"])
+            fault.injected = fault.injected or bool(p["applied"])
+        elif event.type == EventType.FAULT_DETECTED:
+            fault = entry(p["code"], p["step_id"])
+            fault.detected = True
+        elif event.type == EventType.RECOVERY_RESULT:
+            entry(p["code"], p["step_id"]).recoveries.append(p)
+            continue
+        elif event.type == EventType.ESCALATED:
+            known = faults.get((p["reason"], p.get("step_id")))
+            if known is not None:  # a plan escalation has no fault row
+                known.escalated = True
+            continue
+        else:
+            continue
+        fault.plate_id = fault.plate_id or p.get("plate_id")
+        fault.station_id = fault.station_id or p.get("station_id")
+    return faults
+
+
+def _insert_steps(conn: sqlite3.Connection, run_id: str, events: list[Event]) -> None:
+    open_rows: dict[int, int] = {}  # step number -> row still waiting for its result
+    for event in events:
+        p = event.payload
+        if event.type == EventType.STEP_STARTED:
+            cursor = conn.execute(
+                "INSERT INTO steps (run_id, seq, step_no, action, plate_id, source, destination,"
+                " status) VALUES (?, ?, ?, ?, ?, ?, ?, 'interrupted')",
+                (
+                    run_id,
+                    event.seq,
+                    p["step_id"],
+                    p["action"],
+                    p["labware_id"],
+                    p.get("source"),
+                    p.get("destination"),
+                ),
+            )
+            open_rows[p["step_id"]] = int(cursor.lastrowid or 0)
+        elif event.type in (EventType.STEP_COMPLETED, EventType.STEP_FAILED):
+            row = open_rows.pop(p["step_id"], None)
+            status = "ok" if event.type == EventType.STEP_COMPLETED else "failed"
+            conn.execute("UPDATE steps SET status = ? WHERE step_id = ?", (status, row))
+
+
+def load_events(conn: sqlite3.Connection, events: list[Event]) -> None:
+    """Load one run in a single transaction: either all of it is saved or none of it."""
+    first = events[0]
+    run_id = first.run_id
+    by_type = {e.type: e.payload for e in events}  # used only for events that happen once
+    finished = by_type.get(EventType.RUN_FINISHED, {})
+    is_metrics = first.ts == FIXED_EPOCH
+    mode = by_type.get(EventType.RUN_STARTED, {}).get("mode", "request")
+    matches = finished.get("belief_matches")
+    with conn:  # commits on success, rolls back on any exception
+        conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))  # cascades to every table
+        conn.execute(
+            "INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                run_id,
+                "metrics" if is_metrics else mode,
+                None if is_metrics else first.ts.strftime("%Y-%m-%d %H:%M:%S"),
+                by_type.get(EventType.REQUEST_RECEIVED, {}).get("text"),
+                finished.get("status", "unfinished"),
+                finished.get("exit_code"),
+                None if matches is None else int(matches),
+            ),
+        )
+        for event in events:
+            if event.type != EventType.PLAN_ATTEMPT:
+                continue
+            p = event.payload
+            cursor = conn.execute(
+                "INSERT INTO plan_attempts (run_id, attempt, accepted) VALUES (?, ?, ?)",
+                (run_id, p["attempt"], int(p["accepted"])),
+            )
+            conn.executemany(
+                "INSERT INTO plan_issues (attempt_id, code, step_no, message) VALUES (?, ?, ?, ?)",
+                [
+                    (cursor.lastrowid, i["code"], i.get("step_id"), i["message"])
+                    for i in p["issues"]
+                ],
+            )
+        _insert_steps(conn, run_id, events)
+        for (code, step_no), fault in _collect_faults(events).items():
+            cursor = conn.execute(
+                "INSERT INTO faults (run_id, code, step_no, plate_id, station_id, injected,"
+                " detected, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    code,
+                    step_no,
+                    fault.plate_id,
+                    fault.station_id,
+                    int(fault.injected),
+                    int(fault.detected),
+                    fault.outcome,
+                ),
+            )
+            conn.executemany(
+                "INSERT INTO recoveries (fault_id, action, attempt, ok, detail)"
+                " VALUES (?, ?, ?, ?, ?)",
+                [
+                    (cursor.lastrowid, r["action"], r["attempt"], int(r["ok"]), r.get("detail"))
+                    for r in fault.recoveries
+                ],
+            )
+
+
+def load_logs(conn: sqlite3.Connection, paths: Iterable[Path]) -> LoadResult:
+    """Load many logs. A log that cannot be read is reported and skipped, not fatal."""
+    result = LoadResult()
+    for path in sorted(paths):
+        try:
+            load_events(conn, read_log(path))
+        except (HistoryError, KeyError, UnicodeDecodeError) as exc:
+            reason = f"missing field {exc}" if isinstance(exc, KeyError) else str(exc)
+            result.skipped.append((path, reason))
+        else:
+            result.loaded += 1
+    return result
+
+
+def run_query(db_path: Path, sql: str) -> tuple[list[str], list[tuple[Any, ...]]]:
+    """Run one query on a read-only connection. Returns column names and rows."""
+    with closing(connect_read_only(db_path)) as conn:
+        try:
+            cursor = conn.execute(sql)
+            rows = cursor.fetchall()
+        except (sqlite3.Error, sqlite3.Warning) as exc:
+            raise HistoryError(f"SQL error: {exc}") from exc
+        return [c[0] for c in cursor.description or ()], rows
+
+
+def export_csv(db_path: Path, out_dir: Path) -> list[Path]:
+    """Write one CSV per table, for Tableau or a spreadsheet."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for table in TABLES:  # fixed names, never user text
+        columns, rows = run_query(db_path, f"SELECT * FROM {table}")
+        path = out_dir / f"{table}.csv"
+        with path.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(columns)
+            writer.writerows(rows)
+        paths.append(path)
+    return paths
+`,d=`"""Error catalogue: every way a plan can be rejected, and the validator layer that owns it.
 
 Layer 1, schema:   MALFORMED_JSON, SCHEMA_INVALID, DUPLICATE_STEP_ID, PLAN_TOO_LARGE
 Layer 2, names:    UNKNOWN_STATION, UNKNOWN_SLOT, UNKNOWN_LABWARE
@@ -1466,7 +1792,7 @@ class Fault(StrictModel):
     observed_slot: str | None = None
     # x, y, z in metres, then roll, pitch, yaw in radians
     pose: tuple[float, float, float, float, float, float] | None = None
-`,d=`"""Monitor: detect faults by reading simulator sensors only.
+`,f=`"""Monitor: detect faults by reading simulator sensors only.
 
 It imports nothing from labcell.faults on purpose: detection reads sensors only, so it would
 still work if the injector were replaced by a real broken instrument.
@@ -1592,7 +1918,7 @@ def check_after_failed_carry(sim: SimBackend, step: Step, error: SimError) -> Fa
         observed_slot=slot,
         pose=tuple(pose) if pose else None,  # type: ignore[arg-type]
     )
-`,f=`"""Plan schema: what a planner may propose. Numeric limits live in actions.py, not here."""
+`,p=`"""Plan schema: what a planner may propose. Numeric limits live in actions.py, not here."""
 
 from typing import Annotated, Literal
 
@@ -1666,8 +1992,8 @@ Step = Annotated[Move | Dispense | Incubate | Read, Field(discriminator="action"
 
 class Plan(StrictModel):
     steps: Annotated[list[Step], Field(min_length=1, max_length=MAX_STEPS)]
-`,p=`"""Planners turn a plain-language request into a Plan."""
-`,m=`"""Planner interface shared by the offline planner and (later) the Claude planner."""
+`,m=`"""Planners turn a plain-language request into a Plan."""
+`,h=`"""Planner interface shared by the offline planner and (later) the Claude planner."""
 
 from __future__ import annotations
 
@@ -1724,7 +2050,7 @@ class Planner(Protocol):
     def repair(self, ctx: RepairContext) -> Plan: ...
 
     def replan(self, ctx: ReplanContext) -> Plan: ...
-`,h=`"""Claude model ids and prices live here and nowhere else (D-05).
+`,g=`"""Claude model ids and prices live here and nowhere else (D-05).
 
 Prices are ESTIMATES: USD per million tokens, copied from
 https://platform.claude.com/docs/en/about-claude/pricing (read 2026-12-01). Check that page
@@ -1810,7 +2136,7 @@ def estimate_cost_usd(model: str, usage: ClaudeUsage) -> float | None:
         + usage.cache_creation_input_tokens * price.cache_write
         + usage.cache_read_input_tokens * price.cache_read
     ) / 1e6
-`,g=`"""Rule-based keyword planner: no language understanding, just regexes (D-06).
+`,_=`"""Rule-based keyword planner: no language understanding, just regexes (D-06).
 
 It rewrites everyday wording (wording.py), finds one plate ID or "every plate", then walks the step
 words in the order they appear. Anything it does not recognise
@@ -2050,7 +2376,7 @@ class RuleBasedPlanner:
         if world.config.plate(found[0]) is None:
             raise PlanningRefused(f"unknown plate {found[0]}")
         return found
-`,_=`"""Catalogue of deliberate planner mistakes, each with the fix that undoes it (demo, PLN-05).
+`,v=`"""Catalogue of deliberate planner mistakes, each with the fix that undoes it (demo, PLN-05).
 
 Each Mistake keeps \`inject\` (make the error) and \`fix\` (repair it) side by side, like the action
 registry in actions.py. Fixes read only issue.code, issue.step_id, ACTIONS and the World: never
@@ -2300,7 +2626,7 @@ assert tuple(MISTAKES) == UNSAFE_KINDS
 FIX_BY_CODE: Mapping[str, Mistake] = MappingProxyType(
     {m.expected_code: m for m in MISTAKES.values()}
 )
-`,v=`"""Everyday wording for the rule-based planner: still regexes, no language understanding.
+`,y=`"""Everyday wording for the rule-based planner: still regexes, no language understanding.
 
 \`normalize\` rewrites friendly phrases into the planner's own vocabulary ("plate two" -> "P2",
 "warm up" -> "incubate"). \`refuse_if_unclear\` stops a request whose meaning the planner would
@@ -2404,7 +2730,7 @@ def normalize(request: str) -> str:
     for pattern, word in _REPHRASE:
         text = pattern.sub(word, text)
     return text
-`,y=`"""Recovery policy: one table says what to do about each kind of fault.
+`,b=`"""Recovery policy: one table says what to do about each kind of fault.
 
 Adding a fault means adding a row to RECOVERY_POLICY (and a sensor in monitor.py), not another
 branch in the executor. A code with no row gets DEFAULT_RULE: stop and escalate. This module
@@ -2752,7 +3078,7 @@ class Recoverer:
         }
         self.bus.publish(EventType.ESCALATED, payload)
         return Escalated(payload)
-`,b=`"""All console output lives here (and in cli.py). Rich panels, tables, and event rendering."""
+`,x=`"""All console output lives here (and in cli.py). Rich panels, tables, and event rendering."""
 
 from __future__ import annotations
 
@@ -3029,7 +3355,7 @@ class ExecutionRenderer:
             elif p.get("error"):
                 line += f": {p['error']}"
             self.console.print(Text(line, style="red"))
-`,x=`"""Bounded plan repair: validate, send structured errors back to the planner, validate again.
+`,S=`"""Bounded plan repair: validate, send structured errors back to the planner, validate again.
 
 MAX_PLAN_ATTEMPTS is the only attempt limit; the Claude planner in Phase 4 imports it (D-07).
 Every candidate plan goes through validate_candidate, the one validation door (D-10, VAL-04).
@@ -3195,7 +3521,7 @@ def plan_with_repair(
         except PlanningRefused as exc:
             return RepairOutcome("refused", result, tuple(attempts), exc.reason)
     return RepairOutcome("exhausted", result, tuple(attempts), None)
-`,S=`"""Seeded randomness for a whole run: one seed, named streams, stateless keyed draws.
+`,C=`"""Seeded randomness for a whole run: one seed, named streams, stateless keyed draws.
 
 Every random choice (which unsafe mistake the planner makes, which fault is injected, which
 scenario runs) asks RunRng for a generator by stream name and key. Nothing is stored between
@@ -3221,8 +3547,8 @@ class RunRng:
     def draw(self, stream: str, *key: int) -> np.random.Generator:
         """A fresh generator for (seed, stream, scope, key); same inputs, same numbers."""
         return np.random.default_rng([self.seed, self.STREAMS[stream], *self.scope, *key])
-`,C=`"""Simulation backends: FakeSim now, PyBullet later, behind one SimBackend interface."""
-`,w=`"""SimBackend: the interface the executor drives. Every backend must behave the same way."""
+`,w=`"""Simulation backends: FakeSim now, PyBullet later, behind one SimBackend interface."""
+`,T=`"""SimBackend: the interface the executor drives. Every backend must behave the same way."""
 
 from __future__ import annotations
 
@@ -3321,7 +3647,7 @@ class FaultInjectable(Protocol):
         """Make the gripper let go of this plate \`fraction\` of the way through its carry.
         Consumed by the next transfer of that plate."""
         ...
-`,T=`"""FakeSim is "reality"; the executor's World is "belief".
+`,E=`"""FakeSim is "reality"; the executor's World is "belief".
 
 It keeps a slot -> plate table and applies moves instantly, with no physics.
 """
@@ -3443,7 +3769,7 @@ class FakeSim:
 
     def arm_drop(self, plate_id: str, fraction: float) -> None:
         self._armed_drop = (plate_id, fraction)
-`,E=`"""Four-layer plan validator: schema -> names -> dry run -> safety.
+`,D=`"""Four-layer plan validator: schema -> names -> dry run -> safety.
 
 Stops at the first layer that finds problems; later layers are reported as skipped. The dry run
 keeps going past a bad step so one pass reports every independent problem (D-13).
@@ -3649,7 +3975,7 @@ def validate(
         issues=all_issues,
         plan=plan,
     )
-`,D=`"""World model: the static lab layout (WorldConfig) and the mutable belief state (World)."""
+`,O=`"""World model: the static lab layout (WorldConfig) and the mutable belief state (World)."""
 
 from __future__ import annotations
 
@@ -3942,6 +4268,6 @@ class World:
 
     def snapshot(self) -> dict[str, str | None]:
         return dict(self._occupant)
-`;const O=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,k=[`mdurl==0.1.2`,`markdown-it-py==4.3.0`,`pygments==2.21.0`,`rich==15.0.0`],A=/* #__PURE__ */ Object.assign({"../../src/labcell/__init__.py":e,"../../src/labcell/actions.py":t,"../../src/labcell/base.py":n,"../../src/labcell/browser.py":r,"../../src/labcell/cell.py":i,"../../src/labcell/data/world.yaml":a,"../../src/labcell/events.py":o,"../../src/labcell/executor.py":s,"../../src/labcell/exitcodes.py":c,"../../src/labcell/faults.py":l,"../../src/labcell/issues.py":u,"../../src/labcell/monitor.py":d,"../../src/labcell/plan.py":f,"../../src/labcell/planners/__init__.py":p,"../../src/labcell/planners/base.py":m,"../../src/labcell/planners/pricing.py":h,"../../src/labcell/planners/rule_based.py":g,"../../src/labcell/planners/unsafe.py":_,"../../src/labcell/planners/wording.py":v,"../../src/labcell/recovery.py":y,"../../src/labcell/render.py":b,"../../src/labcell/repair.py":x,"../../src/labcell/rng.py":S,"../../src/labcell/sim/__init__.py":C,"../../src/labcell/sim/base.py":w,"../../src/labcell/sim/fake.py":T,"../../src/labcell/validator.py":E,"../../src/labcell/world.py":D}),j=e=>self.postMessage(e);async function M(){let{loadPyodide:e}=await import(
+`;const k=`https://cdn.jsdelivr.net/pyodide/v314.0.8/full/`,A=[`mdurl==0.1.2`,`markdown-it-py==4.3.0`,`pygments==2.21.0`,`rich==15.0.0`],j=/* #__PURE__ */ Object.assign({"../../src/labcell/__init__.py":e,"../../src/labcell/actions.py":t,"../../src/labcell/base.py":n,"../../src/labcell/browser.py":r,"../../src/labcell/cell.py":i,"../../src/labcell/data/world.yaml":a,"../../src/labcell/events.py":o,"../../src/labcell/executor.py":s,"../../src/labcell/exitcodes.py":c,"../../src/labcell/faults.py":l,"../../src/labcell/history.py":u,"../../src/labcell/issues.py":d,"../../src/labcell/monitor.py":f,"../../src/labcell/plan.py":p,"../../src/labcell/planners/__init__.py":m,"../../src/labcell/planners/base.py":h,"../../src/labcell/planners/pricing.py":g,"../../src/labcell/planners/rule_based.py":_,"../../src/labcell/planners/unsafe.py":v,"../../src/labcell/planners/wording.py":y,"../../src/labcell/recovery.py":b,"../../src/labcell/render.py":x,"../../src/labcell/repair.py":S,"../../src/labcell/rng.py":C,"../../src/labcell/sim/__init__.py":w,"../../src/labcell/sim/base.py":T,"../../src/labcell/sim/fake.py":E,"../../src/labcell/validator.py":D,"../../src/labcell/world.py":O}),M=e=>self.postMessage(e);async function N(){let{loadPyodide:e}=await import(
 /* @vite-ignore */
-`${O}pyodide.mjs`),t=await e({indexURL:O});await t.loadPackage([`micropip`,`pydantic`,`pyyaml`,`numpy`],{messageCallback:()=>{}}),await t.pyimport(`micropip`).install(k,{deps:!1});for(let[e,n]of Object.entries(A)){let r=`/lab/${e.replace(`../../src/`,``)}`;t.FS.mkdirTree(r.slice(0,r.lastIndexOf(`/`))),t.FS.writeFile(r,n)}return t.runPython(`import sys; sys.path.insert(0, '/lab')`),t.pyimport(`labcell.browser`).run_request}const N=M();N.then(()=>j({kind:`ready`}),e=>j({kind:`load_failed`,message:String(e)})),self.onmessage=async({data:e})=>{let t;try{t=await N}catch{return}try{let n=JSON.parse(t(e.request,e.unsafe?`random`:void 0,e.trouble));j({kind:`events`,id:e.id,events:n})}catch(t){j({kind:`run_failed`,id:e.id,message:String(t)})}};
+`${k}pyodide.mjs`),t=await e({indexURL:k});await t.loadPackage([`micropip`,`pydantic`,`pyyaml`,`numpy`],{messageCallback:()=>{}}),await t.pyimport(`micropip`).install(A,{deps:!1});for(let[e,n]of Object.entries(j)){let r=`/lab/${e.replace(`../../src/`,``)}`;t.FS.mkdirTree(r.slice(0,r.lastIndexOf(`/`))),t.FS.writeFile(r,n)}return t.runPython(`import sys; sys.path.insert(0, '/lab')`),t.pyimport(`labcell.browser`).run_request}const P=N();P.then(()=>M({kind:`ready`}),e=>M({kind:`load_failed`,message:String(e)})),self.onmessage=async({data:e})=>{let t;try{t=await P}catch{return}try{let n=JSON.parse(t(e.request,e.unsafe?`random`:void 0,e.trouble));M({kind:`events`,id:e.id,events:n})}catch(t){M({kind:`run_failed`,id:e.id,message:String(t)})}};

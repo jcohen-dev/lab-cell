@@ -10,10 +10,12 @@ Nothing to install, no account and no key. The first start downloads about 12 MB
 
 ## Things to try
 
+- **Watch the demo:** a one-minute story with a caught mistake, a dropped plate and a recovery
 - "Warm up plate 2, then measure it"
 - "Measure every plate"
 - **Unsafe plan:** the safety check sends a bad plan back to be fixed before anything moves
-- **Drop a plate, Busy machine, Swap two plates:** cause trouble, even mid-run, and watch the robot notice and recover, or stop safely and say why
+- **Close-up:** the camera follows the work, in light or dark mode
+- **Drop a plate, Busy machine, Swap two plates:** cause a problem, even mid-run, and watch the robot notice and recover, or stop safely and say why
 
 ## What I built
 
