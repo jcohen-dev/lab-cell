@@ -10,7 +10,7 @@ Nothing to install, no account and no key. The first start downloads about 12 MB
 
 ## Things to try
 
-- **Watch the demo:** a one-minute story with a caught mistake, a dropped plate and a recovery
+- **Watch the demo:** a short story with a caught mistake, a dropped plate and a recovery
 - "Warm up plate 2, then measure it"
 - "Measure every plate"
 - **Unsafe plan:** the safety check sends a bad plan back to be fixed before anything moves
